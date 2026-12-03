@@ -13,8 +13,8 @@ services:
     volumes:
       - joinlog-data:/data
     tmpfs:
-      # Container /tmp is only used by Werkzeug for oversized form parts;
-      # the run's own temp data lives on the joinlog-data volume.
+      # Container /tmp is only scratch space; resumable batch staging lives
+      # on the joinlog-data volume so acknowledged bytes survive a restart.
       - /tmp:size=64m
     restart: unless-stopped
 

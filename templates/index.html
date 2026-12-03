@@ -2,40 +2,78 @@
 {% block content %}
   {% if error %}<div class="flash error"><strong>未能开始查询。</strong> {{ error }}</div>{% endif %}
 
-  <section class="card">
-    <h2>发起查询</h2>
-    <form method="post" action="{{ url_for('start_run') }}" enctype="multipart/form-data" id="run-form">
+  {% if running and not running.done %}
+    <section class="card" id="active-run">
+      <h2>正在执行的查询</h2>
+      <p>批次 <code>{{ running.id[:8] }}</code> 的查询正在进行，
+        <a href="{{ url_for('run_status', run_id=running.run_id) }}">查看进度</a>。
+        期间仍可继续上传其它批次，但同一时刻只跑一个查询。</p>
+    </section>
+  {% endif %}
+
+  <section class="card" id="batch-card" style="display:none">
+    <h2>批次 <code id="batch-id-label"></code></h2>
+    <p class="muted" id="batch-state-line"></p>
+
+    <div class="grid">
+      <div class="slot" id="slot-entries">
+        <strong>入口文件</strong>
+        <p class="muted"><span id="entries-confirmed">0</span> / <span id="entries-declared">0</span>
+          （服务已确认的连续字节数）</p>
+        <div class="bar"><i id="bar-entries" style="width:0%;animation:none"></i></div>
+      </div>
+      <div class="slot" id="slot-upstream">
+        <strong>上游文件</strong>
+        <p class="muted"><span id="upstream-confirmed">0</span> / <span id="upstream-declared">0</span>
+          （服务已确认的连续字节数）</p>
+        <div class="bar"><i id="bar-upstream" style="width:0%;animation:none"></i></div>
+      </div>
+    </div>
+
+    <p class="muted" id="budget-line"></p>
+    <div class="flash error" id="batch-error" style="display:none"></div>
+
+    <div class="actions">
+      <button type="button" id="resume-btn" style="display:none">继续上传</button>
+      <button type="button" id="start-btn" style="display:none">开始查询</button>
+      <button type="button" class="ghost" id="abandon-btn">放弃并清理本批次</button>
+      <a class="button ghost" id="status-link" style="display:none" href="#">查看查询进度</a>
+      <span class="hint" id="batch-hint">每块保存成功才确认；断线后回到本页可从已确认位置接着传。</span>
+    </div>
+  </section>
+
+  <section class="card" id="create-card">
+    <h2>发起查询（可断点续传）</h2>
+    <form id="create-form">
       <div class="grid">
         <label>
           <span>入口文件（每行一个请求号）</span>
-          <input type="file" name="entries" accept=".csv,text/csv" required>
+          <input type="file" id="entries-file" accept=".csv,text/csv" required>
+          <small>开始时登记完整长度；页面显示服务已确认的连续字节数。</small>
         </label>
         <label>
           <span>上游文件（请求号, 实例, 状态）</span>
-          <input type="file" name="upstream" accept=".csv,text/csv" required>
+          <input type="file" id="upstream-file" accept=".csv,text/csv" required>
+          <small>断线后回到本页：重新选择同名同长度的原文件即可接着传。</small>
         </label>
         <label>
           <span>内存记录数上限</span>
-          <input type="number" name="memory_records" min="1" step="1" value="{{ default_memory }}" required>
+          <input type="number" name="memory_records" id="memory_records" min="1" step="1"
+                 value="{{ default_memory }}" required>
           <small>内存中最多缓冲的记录数；单请求调用超过它时会落到临时盘。</small>
         </label>
         <label>
           <span>临时盘上限（MiB）</span>
-          <input type="number" name="temp_mb" min="1" step="1" value="{{ default_temp }}" required>
-          <small>本次运行的上传、索引、暂存和结果都计入此额度。</small>
+          <input type="number" name="temp_mb" id="temp_mb" min="1" step="1"
+                 value="{{ default_temp }}" required>
+          <small>两份暂存、索引、调用暂存和结果共用本次临时盘额度。</small>
         </label>
       </div>
-      <button type="submit" id="run-submit">开始查询</button>
-      <span class="hint" id="run-hint">两份文件各只顺读一遍；结果完整生成后才可下载。</span>
+      <div class="flash error" id="create-error" style="display:none"></div>
+      <button type="submit" id="create-submit">登记并开始上传</button>
+      <span class="hint">分块上传，每块 1 MiB；原样重传只计一次，写入失败/内容有变/跳过缺口都会停在原处。</span>
     </form>
   </section>
-
-  {% if active and not active.done %}
-    <section class="card" id="active-run">
-      <h2>正在执行</h2>
-      <p>查询 <code>{{ active.id[:8] }}</code> 正在进行，<a href="{{ url_for('run_status', run_id=active.id) }}">查看进度</a>。</p>
-    </section>
-  {% endif %}
 
   <section class="card" id="published">
     <h2>上一份完整结果</h2>
@@ -53,4 +91,275 @@
       <p class="muted">还没有已发布的结果。</p>
     {% endif %}
   </section>
+{% endblock %}
+
+{% block scripts %}
+<script>
+const CHUNK_SIZE = 1024 * 1024;
+const STORE_KEY = "joinlog.batch.v1";
+const STATE_TEXT = {
+  uploading: "上传中", ready: "两份文件已收齐", running: "查询执行中",
+  done: "查询完成", failed: "查询失败", abandoned: "已清理"
+};
+
+const $ = (id) => document.getElementById(id);
+const fmt = (n) => {
+  n = Number(n) || 0;
+  if (n < 1024) return n + " B";
+  const units = ["KiB", "MiB", "GiB", "TiB"];
+  let v = n / 1024, i = 0;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+  return v.toFixed(1) + " " + units[i];
+};
+const showError = (id, msg) => {
+  const el = $(id);
+  if (!msg) { el.style.display = "none"; el.textContent = ""; return; }
+  el.textContent = msg; el.style.display = "block";
+};
+
+let batch = null;        // server snapshot
+let batchCtx = null;     // {id, entries:{file,size}, upstream:{file,size}}
+let uploading = false;
+
+function storeCtx() {
+  if (!batchCtx) { localStorage.removeItem(STORE_KEY); return; }
+  const nameOf = (slot) => (batchCtx[slot].file ? batchCtx[slot].file.name : null);
+  localStorage.setItem(STORE_KEY, JSON.stringify({
+    id: batchCtx.id,
+    entries: { size: batchCtx.entries.size, name: nameOf("entries") },
+    upstream: { size: batchCtx.upstream.size, name: nameOf("upstream") }
+  }));
+}
+
+async function fetchBatch(id) {
+  const res = await fetch(`/batches/${id}`, {headers: {"Accept": "application/json"}});
+  if (!res.ok) throw new Error((await res.json()).error || "批次不存在");
+  return res.json();
+}
+
+function renderBatch() {
+  if (!batch) return;
+  $("batch-card").style.display = "block";
+  $("create-card").style.display = "none";
+  $("batch-id-label").textContent = batch.id.slice(0, 8);
+  $("batch-state-line").textContent =
+    "状态：" + (STATE_TEXT[batch.state] || batch.state) +
+    (batch.error ? " — " + batch.error : "");
+  for (const slot of ["entries", "upstream"]) {
+    const s = batch.slots[slot];
+    $(`${slot}-confirmed`).textContent = fmt(s.confirmed);
+    $(`${slot}-declared`).textContent = fmt(s.declared);
+    const pct = s.declared ? Math.min(100, (s.confirmed / s.declared) * 100) : 0;
+    $(`bar-${slot}`).style.width = pct.toFixed(1) + "%";
+  }
+  $("budget-line").textContent =
+    `临时盘：已用峰值 ${batch.temp_peak_human} / 上限 ${batch.temp_bytes_human}` +
+    `（两份暂存共用本次额度）`;
+  showError("batch-error", batch.state === "failed" ? batch.error : null);
+
+  const startBtn = $("start-btn"), resumeBtn = $("resume-btn");
+  const abandonBtn = $("abandon-btn"), link = $("status-link");
+  startBtn.style.display = "none"; resumeBtn.style.display = "none";
+  link.style.display = "none";
+  if (batch.state === "uploading") {
+    resumeBtn.style.display = "inline-block";
+    resumeBtn.disabled = uploading;
+    resumeBtn.textContent = uploading ? "正在上传…" : "继续上传";
+  } else if (batch.state === "ready") {
+    startBtn.style.display = "inline-block";
+    startBtn.disabled = false;
+    startBtn.textContent = "开始查询";
+  } else if (batch.state === "running") {
+    link.style.display = "inline-block";
+    link.href = `/runs/${batch.run_id}/status`;
+  } else if (batch.state === "done") {
+    link.style.display = "inline-block";
+    link.href = `/runs/${batch.run_id}/status`;
+    link.textContent = "查看结果并下载";
+  } else if (batch.state === "failed") {
+    resumeBtn.style.display = "none";
+  }
+  abandonBtn.disabled = batch.state === "running";
+}
+
+async function refresh() {
+  if (!batchCtx) return;
+  try {
+    batch = await fetchBatch(batchCtx.id);
+    renderBatch();
+  } catch (err) {
+    showError("batch-error", err.message);
+    localStorage.removeItem(STORE_KEY);
+    batchCtx = null; batch = null;
+    $("batch-card").style.display = "none";
+    $("create-card").style.display = "block";
+  }
+}
+
+async function uploadOne(slot) {
+  const held = batchCtx[slot].file;
+  if (!held) {
+    showError("batch-error", "请先重新选择" + (slot === "entries" ? "入口" : "上游") + "原文件。");
+    return;
+  }
+  const file = held;
+  while (true) {
+    await refresh();
+    const s = batch.slots[slot];
+    if (s.complete) return;
+    const offset = s.confirmed;
+    const end = Math.min(offset + CHUNK_SIZE, file.size);
+    const blob = file.slice(offset, end);
+    let res, data;
+    try {
+      res = await fetch(`/batches/${batchCtx.id}/chunks/${slot}?offset=${offset}`, {
+        method: "PUT",
+        headers: {"Content-Type": "application/octet-stream"},
+        body: blob
+      });
+      data = await res.json();
+    } catch (networkErr) {
+      // Connection dropped mid-upload: nothing is acknowledged until the
+      // server confirms a saved chunk, so refresh and continue from the
+      // last acknowledged offset.
+      showError("batch-error", "连接中断：将从服务已确认的位置继续（" +
+        (slot === "entries" ? "入口" : "上游") + "）。");
+      await new Promise((r) => setTimeout(r, 800));
+      continue;
+    }
+    if (data.batch) batch = data.batch;
+    renderBatch();
+    if (!res.ok) {
+      showError("batch-error", data.error || "分块被拒绝，进度停在原处");
+      return;
+    }
+    showError("batch-error", null);
+    if (end >= file.size) return;
+  }
+}
+
+async function uploadAll() {
+  if (uploading) return;
+  uploading = true;
+  try {
+    await uploadOne("entries");
+    await uploadOne("upstream");
+    await refresh();
+    if (batch.complete && batch.state === "ready") {
+      $("batch-hint").textContent = "两份文件均已收齐，可以开始查询。";
+    }
+  } finally {
+    uploading = false;
+    renderBatch();
+  }
+}
+
+$("create-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const entries = $("entries-file").files[0];
+  const upstream = $("upstream-file").files[0];
+  if (!entries || !upstream) {
+    showError("create-error", "请同时选择入口文件和上游文件"); return;
+  }
+  const form = new FormData();
+  form.append("memory_records", $("memory_records").value);
+  form.append("temp_mb", $("temp_mb").value);
+  form.append("entries_length", String(entries.size));
+  form.append("upstream_length", String(upstream.size));
+  const btn = $("create-submit");
+  btn.disabled = true; btn.textContent = "登记中…";
+  try {
+    const res = await fetch("/batches", {method: "POST", body: form});
+    const data = await res.json();
+    if (!res.ok) { showError("create-error", data.error); return; }
+    showError("create-error", null);
+    batch = data;
+    batchCtx = {
+      id: data.id,
+      entries: {file: entries, size: entries.size},
+      upstream: {file: upstream, size: upstream.size}
+    };
+    storeCtx();
+    renderBatch();
+    uploadAll();
+  } catch (err) {
+    showError("create-error", "无法建立批次：" + err.message);
+  } finally {
+    btn.disabled = false; btn.textContent = "登记并开始上传";
+  }
+});
+
+$("resume-btn").addEventListener("click", () => {
+  if (batchCtx && (!batchCtx.entries.file || !batchCtx.upstream.file)) {
+    showError("batch-error", "请重新选择两份原文件后再继续（长度须与登记一致）。");
+    return;
+  }
+  uploadAll();
+});
+
+// Re-selecting the same files after a page reload reattaches them to the
+// stored batch, provided their registered lengths still match.
+function reattach(slot, input) {
+  input.addEventListener("change", () => {
+    const f = input.files[0];
+    if (!batchCtx || !f) return;
+    const declared = batch.slots[slot].declared;
+    if (f.size !== declared) {
+      showError("batch-error",
+        `${input.id === "entries-file" ? "入口" : "上游"}文件长度 ${fmt(f.size)} 与登记的 ${fmt(declared)} 不一致。`);
+      input.value = "";
+      return;
+    }
+    batchCtx[slot].file = f;
+    showError("batch-error", null);
+  });
+}
+reattach("entries", $("entries-file"));
+reattach("upstream", $("upstream-file"));
+
+$("start-btn").addEventListener("click", async () => {
+  const btn = $("start-btn");
+  btn.disabled = true; btn.textContent = "启动中…";
+  try {
+    const res = await fetch(`/batches/${batchCtx.id}/start`, {method: "POST"});
+    const data = await res.json();
+    if (!res.ok) { showError("batch-error", data.error); btn.disabled = false;
+      btn.textContent = "开始查询"; return; }
+    window.location.href = data.status_url;
+  } catch (err) {
+    showError("batch-error", "启动失败：" + err.message);
+    btn.disabled = false; btn.textContent = "开始查询";
+  }
+});
+
+$("abandon-btn").addEventListener("click", async () => {
+  if (!batchCtx) return;
+  if (!confirm("确认放弃并清理本批次的全部暂存？")) return;
+  await fetch(`/batches/${batchCtx.id}/abandon`, {method: "POST"})
+    .catch(() => {});
+  localStorage.removeItem(STORE_KEY);
+  window.location.reload();
+});
+
+// On load: reattach to the stored batch if the operator returns mid-upload.
+(async function init() {
+  const saved = localStorage.getItem(STORE_KEY);
+  if (!saved) return;
+  let info;
+  try { info = JSON.parse(saved); } catch { localStorage.removeItem(STORE_KEY); return; }
+  try {
+    batch = await fetchBatch(info.id);
+  } catch (err) {
+    localStorage.removeItem(STORE_KEY);
+    return;
+  }
+  batchCtx = {id: info.id, entries: {file: null, size: info.entries.size},
+              upstream: {file: null, size: info.upstream.size}};
+  renderBatch();
+  if (batch.state === "uploading") {
+    showError("batch-error",
+      "检测到未完成的批次：请重新选择两份原文件（同名同长度），再点“继续上传”。");
+  }
+})();
+</script>
 {% endblock %}

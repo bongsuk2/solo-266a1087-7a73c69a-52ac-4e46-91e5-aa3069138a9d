@@ -13,7 +13,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY joinlog.py app.py ./
 COPY templates ./templates
 
-RUN mkdir -p /data/runs /data/results \
+RUN mkdir -p /data/batches /data/results \
     && useradd --system --uid 10001 --home /data appuser \
     && chown -R appuser /data
 

@@ -15,7 +15,7 @@
           （{{ published.created }}，{{ published.result_bytes | filesize }}）
         </div>
       {% endif %}
-      <p><a href="{{ url_for('index') }}">返回重新发起查询</a></p>
+      <p><a href="{{ url_for('index') }}">返回首页：可清理该批次后重新发起，已收齐的原件仍保留在批次中。</a></p>
     {% elif run.done %}
       <div class="flash ok">完整结果已生成，可以下载。</div>
       <p><a class="button" href="{{ url_for('run_result', run_id=run.id) }}">下载结果 CSV（{{ run.result_human }}）</a></p>
@@ -76,15 +76,6 @@
       setTimeout(poll, 700);
     };
     setTimeout(poll, 500);
-  }
-  const form = document.getElementById("run-form");
-  if (form) {
-    form.addEventListener("submit", () => {
-      const btn = document.getElementById("run-submit");
-      btn.disabled = true;
-      btn.textContent = "正在上传…";
-      document.getElementById("run-hint").textContent = "上传完成后会跳转到进度页。";
-    });
   }
 </script>
 {% endblock %}

@@ -42,6 +42,14 @@
       border: 0; border-radius: 8px; background: var(--accent); color: #04101f;
       font-weight: 700; font-size: 15px; text-decoration: none; cursor: pointer;
     }
+    button.ghost, .button.ghost {
+      background: transparent; color: var(--accent);
+      border: 1px solid var(--line);
+    }
+    .slot { background: #0e1526; border: 1px solid var(--line); border-radius: 9px; padding: 12px 14px; }
+    .slot p { margin: 6px 0 0; font-variant-numeric: tabular-nums; }
+    .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+    .actions .button { margin-top: 18px; }
     button:disabled { opacity: .55; cursor: progress; }
     .hint { margin-left: 14px; color: var(--muted); font-size: 13px; }
     .flash { border-radius: 10px; padding: 12px 16px; margin-bottom: 20px; }
